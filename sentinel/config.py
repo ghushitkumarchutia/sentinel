@@ -29,7 +29,7 @@ class Target:
     path: str | None
 
 
-def _parse_target(raw: object) -> Target:
+def parse_target(raw: object) -> Target:
     if not isinstance(raw, dict):
         raise ConfigError("expected a target table")
     kind = raw.get("kind")
@@ -108,7 +108,7 @@ def load_targets(path: Path) -> list[Target]:
     ids = set()
     for index, raw in enumerate(raw_targets, start=1):
         try:
-            target = _parse_target(raw)
+            target = parse_target(raw)
         except ConfigError as error:
             raise ConfigError(f"target {index}: {error}") from None
         if target.id in ids:
