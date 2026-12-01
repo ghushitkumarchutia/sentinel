@@ -83,19 +83,29 @@ buckets AS (
     ) tick(bucket_start)
     LEFT JOIN latency l ON l.bucket_start = tick.bucket_start
 ),
-latest AS (
+observed_checks AS NOT MATERIALIZED (
     SELECT c.*
     FROM bounds b JOIN public.checks c ON c.service_id = b.id
     WHERE c.slot_at BETWEEN b.active_from AND b.as_of
       AND (b.retired_at IS NULL OR c.slot_at < b.retired_at)
       AND c.observed_at <= b.as_of
       AND c.slot_at = date_bin(b.cadence, c.slot_at, b.epoch)
-    ORDER BY c.slot_at DESC LIMIT 1
+),
+latest AS (
+    SELECT * FROM observed_checks ORDER BY slot_at DESC LIMIT 1
 )
 SELECT jsonb_build_object(
     'as_of', b.as_of, 'window', %(window)s::text,
     'window_start', b.window_start, 'window_end', b.window_end,
     'service', to_jsonb(s), 'latest', to_jsonb(l),
+    'last_verified_tls', (
+        SELECT to_jsonb(tls) FROM (
+            SELECT observed_at AS verified_at, tls_expires_at AS expires_at
+            FROM observed_checks
+            WHERE b.kind = 'https' AND tls_status = 'ok' AND tls_expires_at IS NOT NULL
+            ORDER BY slot_at DESC LIMIT 1
+        ) tls
+    ),
     'current_status', CASE
         WHEN l.state IS NULL THEN 'NO DATA'
         WHEN b.as_of - l.observed_at > 2 * b.cadence THEN 'STALE'

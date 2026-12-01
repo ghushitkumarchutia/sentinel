@@ -194,3 +194,30 @@ def test_unknown_id_and_invalid_report_inputs(database):
     with reader.transaction():
         with pytest.raises(DatabaseConfigError, match="idle autocommit"):
             service_report(reader, service_id)
+
+
+def test_last_verified_tls_expiry_keeps_its_original_timestamp(database):
+    owner, reader, service_id = database
+    add_service(owner, service_id)
+    owner.execute("UPDATE public.services SET kind = 'https', port = 8443 WHERE id = %s", (service_id,))
+    verified_at = START + timedelta(seconds=3)
+    expires_at = START + timedelta(days=7)
+    later_slot = START + 61 * MINUTE
+    owner.execute(
+        """
+        INSERT INTO public.checks
+            (service_id, slot_at, observed_at, state, reason_code, dns_status, tcp_status,
+             tls_status, http_stage_status, http_status, tls_expires_at)
+        VALUES (%s, %s, %s, 'UP', 'ok', 'ok', 'ok', 'ok', 'ok', 200, %s),
+               (%s, %s, %s, 'DOWN', 'tls_certificate_invalid', 'ok', 'ok', 'failed', 'skipped', NULL, NULL)
+        """,
+        (service_id, START, verified_at, expires_at, service_id, later_slot, later_slot + timedelta(seconds=3)),
+    )
+    report = service_report(reader, service_id, as_of=START + 65 * MINUTE)
+    assert report["latest"]["tls_expires_at"] is None
+    assert report["latest"]["reason_code"] == "tls_certificate_invalid"
+    assert report["last_verified_tls"] == {
+        "verified_at": verified_at.isoformat(),
+        "expires_at": expires_at.isoformat(),
+    }
+    assert len(report["recent_checks"]) == 1

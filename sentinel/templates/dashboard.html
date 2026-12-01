@@ -1,0 +1,233 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Service health · Sentinel</title>
+    <link
+      rel="stylesheet"
+      href="{{ url_for('static', filename='dashboard.css') }}"
+    />
+    <script
+      src="{{ url_for('static', filename='dashboard.js') }}"
+      defer
+    ></script>
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="frame topbar-content">
+        <span class="brand">Sentinel</span>
+        <p id="snapshot" hidden>Updated <span id="snapshot-time"></span></p>
+      </div>
+    </header>
+
+    <main class="frame">
+      <div class="page-heading">
+        <h1>Service health</h1>
+        <div class="controls">
+          <div class="field">
+            <label for="service-select">Service</label>
+            <div class="select-wrap">
+              <select id="service-select" disabled></select>
+            </div>
+          </div>
+          <div class="field">
+            <label for="window-select">History window</label>
+            <div class="select-wrap">
+              <select id="window-select">
+                <option value="1h">Last hour</option>
+                <option value="24h">Last 24 hours</option>
+              </select>
+            </div>
+          </div>
+          <button id="refresh" type="button">Refresh</button>
+        </div>
+      </div>
+
+      <p id="notice" class="notice" role="status">Loading monitoring data…</p>
+      <noscript
+        ><p class="notice">
+          Enable JavaScript to view monitoring data.
+        </p></noscript
+      >
+
+      <section
+        id="service-report"
+        class="report"
+        aria-labelledby="service-name"
+        hidden
+      >
+        <header class="service-heading">
+          <div>
+            <div class="service-title">
+              <h2 id="service-name"></h2>
+              <span id="current-state" class="state"></span>
+            </div>
+            <p class="endpoint"><code id="endpoint"></code></p>
+          </div>
+          <div class="observation">
+            <p>Last observation <span id="last-observation"></span></p>
+            <p id="last-state" hidden></p>
+            <p id="cadence"></p>
+          </div>
+        </header>
+
+        <p id="history-window" class="history-window"></p>
+        <dl class="metrics">
+          <div class="metric">
+            <dt>Observed availability</dt>
+            <dd id="availability"></dd>
+            <dd id="availability-count" class="metric-detail"></dd>
+          </div>
+          <div class="metric">
+            <dt>Known coverage</dt>
+            <dd id="coverage"></dd>
+            <dd id="coverage-count" class="metric-detail"></dd>
+          </div>
+          <div class="metric">
+            <dt>Unknown slots</dt>
+            <dd id="unknown-count"></dd>
+            <dd class="metric-detail">Check could not determine health</dd>
+          </div>
+          <div class="metric">
+            <dt>Missing slots</dt>
+            <dd id="missing-count"></dd>
+            <dd class="metric-detail">No observation recorded</dd>
+          </div>
+        </dl>
+
+        <div class="detail-grid">
+          <section class="panel" aria-labelledby="stages-heading">
+            <h3 id="stages-heading">Latest diagnostics</h3>
+            <p id="diagnostics-empty" class="empty" hidden>
+              No observations yet.
+            </p>
+            <div id="diagnostics">
+              <dl class="diagnostic-meta">
+                <div>
+                  <dt>Reason</dt>
+                  <dd><code id="reason"></code></dd>
+                </div>
+                <div>
+                  <dt>Selected IPv4</dt>
+                  <dd id="selected-ip"></dd>
+                </div>
+                <div>
+                  <dt>HTTP status</dt>
+                  <dd id="http-status"></dd>
+                </div>
+              </dl>
+              <table>
+                <thead>
+                  <tr>
+                    <th scope="col">Stage</th>
+                    <th scope="col">Result</th>
+                    <th scope="col">Time</th>
+                  </tr>
+                </thead>
+                <tbody id="stage-rows"></tbody>
+              </table>
+            </div>
+            <div id="certificate" class="certificate" hidden>
+              <h4 id="expiry-label">Certificate expiry</h4>
+              <p id="expiry-time"></p>
+              <p id="expiry-note" class="muted"></p>
+              <p id="expiry-warning" class="expiry-warning" hidden></p>
+            </div>
+          </section>
+
+          <section class="panel" aria-labelledby="latency-heading">
+            <h3 id="latency-heading">HTTP response time</h3>
+            <p class="muted">
+              Mean time to response headers for successful checks.
+            </p>
+            <p id="latency-empty" class="empty" hidden></p>
+            <div id="latency-chart" class="chart" aria-hidden="true" hidden>
+              <div class="chart-scale">
+                <span id="chart-max"></span><span>0 ms</span>
+              </div>
+              <div class="chart-plot">
+                <div id="latency-bars" class="chart-bars"></div>
+                <div class="chart-range">
+                  <span id="chart-start"></span><span id="chart-end"></span>
+                </div>
+              </div>
+            </div>
+            <details id="bucket-details" hidden>
+              <summary>Latency buckets</summary>
+              <table>
+                <thead>
+                  <tr>
+                    <th scope="col">Start (UTC)</th>
+                    <th scope="col">Samples</th>
+                    <th scope="col">Mean</th>
+                  </tr>
+                </thead>
+                <tbody id="bucket-rows"></tbody>
+              </table>
+            </details>
+          </section>
+        </div>
+
+        <div class="history-grid">
+          <section class="panel" aria-labelledby="checks-heading">
+            <h3 id="checks-heading">Recent checks</h3>
+            <p id="checks-empty" class="empty" hidden>
+              No completed checks in this window.
+            </p>
+            <div
+              id="checks-table"
+              class="table-scroll"
+              tabindex="0"
+              role="region"
+              aria-label="Recent checks"
+            >
+              <table>
+                <thead>
+                  <tr>
+                    <th scope="col">Observed (UTC)</th>
+                    <th scope="col">State</th>
+                    <th scope="col">Reason</th>
+                    <th scope="col">HTTP</th>
+                  </tr>
+                </thead>
+                <tbody id="check-rows"></tbody>
+              </table>
+            </div>
+            <p id="checks-truncated" class="muted" hidden>
+              Showing the newest 30 checks.
+            </p>
+          </section>
+
+          <section class="panel" aria-labelledby="events-heading">
+            <h3 id="events-heading">Failure and recovery</h3>
+            <p id="events-empty" class="empty" hidden>
+              No failure or recovery events in this window.
+            </p>
+            <div
+              id="events-table"
+              class="table-scroll"
+              tabindex="0"
+              role="region"
+              aria-label="Failure and recovery events"
+            >
+              <table>
+                <thead>
+                  <tr>
+                    <th scope="col">Observed (UTC)</th>
+                    <th scope="col">Event</th>
+                    <th scope="col">Evidence</th>
+                  </tr>
+                </thead>
+                <tbody id="event-rows"></tbody>
+              </table>
+            </div>
+            <p id="events-truncated" class="muted" hidden>
+              Showing the newest 20 events.
+            </p>
+          </section>
+        </div>
+      </section>
+    </main>
+  </body>
+</html>

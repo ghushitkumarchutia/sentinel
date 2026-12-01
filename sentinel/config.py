@@ -29,6 +29,10 @@ class Target:
     path: str | None
 
 
+def is_service_id(value: object) -> bool:
+    return isinstance(value, str) and len(value) <= 63 and SLUG.fullmatch(value) is not None
+
+
 def parse_target(raw: object) -> Target:
     if not isinstance(raw, dict):
         raise ConfigError("expected a target table")
@@ -40,7 +44,7 @@ def parse_target(raw: object) -> Target:
         raise ConfigError("target has missing or unknown fields for its kind")
 
     target_id = raw["id"]
-    if not isinstance(target_id, str) or len(target_id) > 63 or not SLUG.fullmatch(target_id):
+    if not is_service_id(target_id):
         raise ConfigError("id must be a lowercase slug of at most 63 characters")
 
     label = raw["label"]

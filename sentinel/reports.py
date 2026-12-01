@@ -5,7 +5,7 @@ from pathlib import Path
 import psycopg
 from psycopg.pq import TransactionStatus
 
-from sentinel.config import SLUG
+from sentinel.config import is_service_id
 from sentinel.db import DatabaseConfigError, require_schema_version
 
 WINDOWS = {
@@ -74,7 +74,7 @@ def active_service_statuses(connection: psycopg.Connection, *, as_of: datetime |
 def service_report(
     connection: psycopg.Connection, service_id: str, window: str = "1h", *, as_of: datetime | None = None,
 ) -> dict | None:
-    if not isinstance(service_id, str) or len(service_id) > 63 or not SLUG.fullmatch(service_id):
+    if not is_service_id(service_id):
         raise ValueError("service id must be a lowercase slug of at most 63 characters")
     if not isinstance(window, str) or window not in WINDOWS:
         raise ValueError("window must be 1h or 24h")
