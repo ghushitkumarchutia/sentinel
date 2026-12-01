@@ -2,7 +2,7 @@ import os
 import subprocess
 import sys
 from dataclasses import replace
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import psycopg
@@ -11,8 +11,9 @@ from psycopg.errors import CheckViolation, InsufficientPrivilege
 
 from sentinel import check_once
 from sentinel.config import load_targets
-from sentinel.db import DatabaseConfigError
+from sentinel.db import DatabaseConfigError, insert_observations, select_due_targets
 from sentinel.setup_db import OWNER_ROLE, WEB_ROLE, WORKER_ROLE, SetupError, bootstrap
+from sentinel.transform import no_evidence, normalize_observation
 
 MANIFEST_PATH = Path(os.environ.get("SENTINEL_TARGETS_FILE", "/app/config/targets.toml"))
 INSERT_CHECK = """
@@ -221,3 +222,52 @@ def test_observation_rejects_an_open_transaction(owner, monkeypatch):
         worker.execute("SELECT 1")
         with pytest.raises(DatabaseConfigError, match="idle autocommit"):
             check_once.observe_once(worker, "fixture-tcp", fixture_slot(owner))
+
+
+def test_worker_batch_is_atomic_and_replay_preserves_the_first_result(owner):
+    slot = fixture_slot(owner) + timedelta(minutes=10)
+    completed_at = slot + timedelta(seconds=1)
+    batch = tuple(
+        normalize_observation(no_evidence(target, "probe_error", completed_at), target, slot, completed_at)
+        for target in load_targets(MANIFEST_PATH)[:2]
+    )
+    invalid = replace(batch[1], dns_ms=-1)
+    with connect(WORKER_ROLE, "db_worker_password") as worker, worker.transaction(force_rollback=True):
+        with pytest.raises(CheckViolation):
+            insert_observations(worker, (batch[0], invalid))
+        query = "SELECT service_id, reason_code FROM public.checks WHERE slot_at = %s ORDER BY service_id"
+        assert worker.execute(query, (slot,)).fetchall() == []
+        assert insert_observations(worker, batch) == 2
+        replay = (replace(batch[0], reason_code="probe_deadline"), batch[1])
+        assert insert_observations(worker, replay) == 0
+        assert worker.execute(query, (slot,)).fetchall() == sorted(
+            (observation.service_id, "probe_error") for observation in batch
+        )
+
+
+def test_due_targets_respect_activation_retirement_grid_and_stored_checks(owner):
+    slot = datetime(2026, 1, 1, 12, 5, tzinfo=UTC)
+    earlier = slot - timedelta(minutes=1)
+    with owner.transaction(force_rollback=True):
+        owner.execute(
+            "UPDATE public.services SET active_from = %s, retired_at = %s WHERE id = 'fixture-tcp'",
+            (earlier, slot),
+        )
+        owner.execute(
+            "UPDATE public.services SET active_from = %s, period_s = 300 WHERE id = 'fixture-http'",
+            (earlier,),
+        )
+        owner.execute("UPDATE public.services SET active_from = %s WHERE id = 'fixture-https'", (slot,))
+        assert [target.id for target in select_due_targets(owner, earlier)] == ["fixture-tcp"]
+        due = select_due_targets(owner, slot)
+        assert [target.id for target in due] == ["fixture-http", "fixture-https"]
+        completed_at = slot + timedelta(seconds=1)
+        https = due[1]
+        observation = normalize_observation(
+            no_evidence(https, "probe_deadline", completed_at), https, slot, completed_at,
+        )
+        assert insert_observations(owner, (observation,)) == 1
+        assert [target.id for target in select_due_targets(owner, slot)] == ["fixture-http"]
+        assert [target.id for target in select_due_targets(owner, slot + timedelta(minutes=1))] == [
+            "fixture-https"
+        ]

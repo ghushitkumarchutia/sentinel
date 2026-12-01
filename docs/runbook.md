@@ -50,7 +50,7 @@ The preflight found Canonical Ubuntu 24.04 amd64 AMI `ami-0c66e65aa653719c5`. To
 
 ## Local bootstrap
 
-From the repository root, prepare the local secrets, then start PostgreSQL, the fixture and one-shot setup.
+From the repository root, prepare the local secrets, then start PostgreSQL, the fixture, setup and the worker.
 
 ```sh
 umask 077
@@ -61,11 +61,24 @@ docker compose wait setup
 docker compose logs setup
 ```
 
-Setup reports schema version 1 and the number of configured targets. Run `docker compose run --rm setup` after a catalog change. The PostgreSQL volume preserves the catalog and observations across container replacement. PostgreSQL and the fixture are reachable on their Compose networks.
+Setup reports schema version 1 and the number of configured targets. The PostgreSQL volume preserves the catalog and observations across container replacement. PostgreSQL and the fixture are reachable on their Compose networks.
 
 Preparation uses the OpenSSL binary already in the pinned Debian-based PostgreSQL image. It keeps the generated files inside the private `.local/` directory. Individual Compose secret mounts let their intended consumers read the required files. The local CA signing key is discarded after issuance. To renew an expired certificate, stop the fixture, move `.local/secrets/fixture` aside, rerun preparation and recreate the fixture so it loads the new certificate. [Compose file secrets](https://docs.docker.com/compose/how-tos/use-secrets/) · [OpenSSL certificate extensions](https://docs.openssl.org/3.5/man5/x509v3_config/)
 
 The fixture returns 200 from `/health` while `.local/fixture-health/healthy` exists and 503 when that file is absent. Preparation preserves the marker's current state after the first run.
+
+### Scheduled collection
+
+After setup succeeds and the fixture is healthy, the worker waits until the next UTC minute. It holds an exclusive file lock on the project's shared `worker_lock` volume for its lifetime. A second worker waits for that lock. This protects collection within one Compose project on one host. [Python file locks](https://docs.python.org/3.14/library/fcntl.html#fcntl.flock)
+
+Use `docker compose logs worker` to see JSON log entries for collected observations, inserted rows, replay conflicts and skipped ticks. If the database is unavailable at target lookup, collection skips that minute. A transient batch write failure gets one replay of the same observations. Following restart, the worker starts at the next UTC minute. Skipped and uncommitted slots appear as gaps in history.
+
+For a catalog change, stop collection while applying the updated manifest.
+
+```sh
+docker compose stop worker
+docker compose run --rm setup && docker compose up -d worker
+```
 
 ### Record one observation
 
@@ -91,3 +104,5 @@ Run integration tests in a separate Compose project and local directory. Stop th
   exit "$status"
 )
 ```
+
+Start the local stack again with `docker compose up -d` after the test project releases the fixture subnet.

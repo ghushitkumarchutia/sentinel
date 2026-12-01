@@ -133,6 +133,31 @@ services:
         bind:
           create_host_path: false
 
+  worker:
+    build:
+      context: .
+      target: runtime
+    command: ["python", "-m", "sentinel.worker"]
+    environment:
+      DB_HOST: db
+      DB_NAME: ${SENTINEL_DB_NAME:-sentinel}
+    secrets:
+      - db_worker_password
+      - fixture_ca
+    volumes:
+      - worker_lock:/var/lib/sentinel
+    networks:
+      - data
+      - probe
+    depends_on:
+      setup:
+        condition: service_completed_successfully
+      fixture:
+        condition: service_healthy
+    restart: unless-stopped
+    stop_grace_period: 30s
+    logging: *logging
+
   tests:
     profiles: [test]
     build:
@@ -188,6 +213,7 @@ networks:
 
 volumes:
   pgdata:
+  worker_lock:
 
 secrets:
   db_owner_password:
