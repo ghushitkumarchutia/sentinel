@@ -50,7 +50,7 @@ The preflight found Canonical Ubuntu 24.04 amd64 AMI `ami-0c66e65aa653719c5`. To
 
 ## Local bootstrap
 
-From the repository root, prepare the local secrets, then start PostgreSQL, the fixture, setup and the worker.
+From the repository root, prepare the local secrets, then start the Compose stack.
 
 ```sh
 umask 077
@@ -62,6 +62,19 @@ docker compose logs setup
 ```
 
 Setup reports schema version 1 and the number of configured targets. The PostgreSQL volume preserves the catalog and observations across container replacement. PostgreSQL and the fixture are reachable on their Compose networks.
+
+### Open the dashboard
+
+Open [Sentinel on loopback](http://127.0.0.1:8080/). Select a service and history window, then use Refresh for an immediate update. The page updates every minute while it is visible. `SENTINEL_HTTP_PORT` changes the local proxy port and defaults to 8080.
+
+Nginx publishes only the loopback port. The web service uses the PostgreSQL reader role. `/livez` checks the web process, and `/readyz` checks the database schema. Nginx resolves the web container through Docker DNS when its address changes. [Nginx upstream resolution](https://nginx.org/en/docs/http/ngx_http_upstream_module.html#server) · [Docker port publishing](https://docs.docker.com/engine/network/port-publishing/)
+
+```sh
+docker compose exec -T proxy nginx -t
+curl -fsS http://127.0.0.1:8080/readyz
+```
+
+For a 502, check `docker compose ps` and `docker compose logs proxy web`. A 503 from readiness or the report API indicates a failed database or schema check. Look for the error class or SQLSTATE in the web log.
 
 Preparation uses the OpenSSL binary already in the pinned Debian-based PostgreSQL image. It keeps the generated files inside the private `.local/` directory. Individual Compose secret mounts let their intended consumers read the required files. The local CA signing key is discarded after issuance. To renew an expired certificate, stop the fixture, move `.local/secrets/fixture` aside, rerun preparation and recreate the fixture so it loads the new certificate. [Compose file secrets](https://docs.docker.com/compose/how-tos/use-secrets/) · [OpenSSL certificate extensions](https://docs.openssl.org/3.5/man5/x509v3_config/)
 
@@ -90,7 +103,7 @@ docker compose --profile tools run --rm --build check-once fixture-https
 
 The command reads the PostgreSQL catalog using the worker role and chooses the current UTC slot on the target's cadence. A newly configured target becomes eligible at its first aligned slot. The command gives the probe subprocess eight seconds to return a result, validates the result, and inserts one observation. The output reports stage timings in milliseconds, certificate expiry and a `stored` flag. A false flag means the database already holds that service and slot. The observation state describes the target, while the command exit code reports whether the check could be processed. [Python subprocess timeout](https://docs.python.org/3.14/library/subprocess.html#subprocess.run) · [urllib3 pinned HTTPS transport](https://urllib3.readthedocs.io/en/2.8.0/advanced-usage.html#custom-sni-hostname)
 
-Run integration tests in a separate Compose project and local directory. Stop the local stack with `docker compose down` to release the fixed fixture subnet while preserving its database volume.
+Run integration tests in a separate Compose project and local directory. Stop the local stack with `docker compose down` to release the fixture subnet and proxy port while preserving its database volume.
 
 ```sh
 (

@@ -1,6 +1,7 @@
 name: sentinel
 
 x-postgres-image: &postgres-image postgres:17.12-trixie@sha256:97fb53376be3e4fb1a8a61421daa69dcc3bf2fa39bda3259f5245f9a455af1a9
+x-nginx-image: &nginx-image nginx:1.30.8-trixie@sha256:755983e0e0e568e4c86297cc91485d7a6f9fb73e42d8a19cdba3eac9e8b8cfc9
 x-db-environment: &db-environment
   DB_HOST: db
   DB_NAME: ${SENTINEL_DB_NAME:-sentinel}
@@ -73,7 +74,7 @@ services:
     logging: *logging
 
   fixture:
-    image: nginx:1.30.8-trixie@sha256:755983e0e0e568e4c86297cc91485d7a6f9fb73e42d8a19cdba3eac9e8b8cfc9
+    image: *nginx-image
     secrets:
       - fixture_leaf
       - fixture_key
@@ -158,12 +159,93 @@ services:
     stop_grace_period: 30s
     logging: *logging
 
+  web:
+    build:
+      context: .
+      target: runtime
+    command:
+      [
+        "gunicorn",
+        "--bind",
+        "0.0.0.0:8000",
+        "--workers",
+        "2",
+        "--worker-class",
+        "sync",
+        "--timeout",
+        "15",
+        "sentinel.web:app",
+      ]
+    environment:
+      DB_HOST: db
+      DB_NAME: ${SENTINEL_DB_NAME:-sentinel}
+    secrets:
+      - db_web_password
+    networks:
+      - front
+      - data
+    depends_on:
+      setup:
+        condition: service_completed_successfully
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/readyz', timeout=5).close()",
+        ]
+      interval: 5s
+      timeout: 6s
+      retries: 6
+      start_period: 5s
+    restart: unless-stopped
+    logging: *logging
+
+  proxy:
+    image: *nginx-image
+    volumes:
+      - type: bind
+        source: ./deploy/nginx.conf
+        target: /etc/nginx/nginx.conf
+        read_only: true
+        bind:
+          create_host_path: false
+    networks:
+      - front
+    ports:
+      - host_ip: 127.0.0.1
+        published: "${SENTINEL_HTTP_PORT:-8080}"
+        target: 8080
+        protocol: tcp
+    depends_on:
+      web:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "curl",
+          "-fsS",
+          "--max-time",
+          "6",
+          "http://127.0.0.1:8080/readyz",
+        ]
+      interval: 10s
+      timeout: 7s
+      retries: 6
+      start_period: 5s
+    restart: unless-stopped
+    logging: *logging
+
   tests:
     profiles: [test]
     build:
       context: .
       target: test
-    environment: *db-environment
+    environment:
+      <<: *db-environment
+      SENTINEL_PROXY_URL: http://proxy:8080
     secrets:
       - db_owner_password
       - db_web_password
@@ -174,10 +256,13 @@ services:
     networks:
       - data
       - probe
+      - front
     depends_on:
       setup:
         condition: service_completed_successfully
       fixture:
+        condition: service_healthy
+      proxy:
         condition: service_healthy
     logging: *logging
 
@@ -204,6 +289,7 @@ services:
     logging: *logging
 
 networks:
+  front:
   data:
     internal: true
   probe:
