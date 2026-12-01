@@ -2,13 +2,16 @@ import os
 import subprocess
 import sys
 from dataclasses import replace
+from datetime import timedelta
 from pathlib import Path
 
 import psycopg
 import pytest
 from psycopg.errors import CheckViolation, InsufficientPrivilege
 
+from sentinel import check_once
 from sentinel.config import load_targets
+from sentinel.db import DatabaseConfigError
 from sentinel.setup_db import OWNER_ROLE, WEB_ROLE, WORKER_ROLE, SetupError, bootstrap
 
 MANIFEST_PATH = Path(os.environ.get("SENTINEL_TARGETS_FILE", "/app/config/targets.toml"))
@@ -167,3 +170,54 @@ def test_catalog_replacement_retires_old_id_at_the_new_activation(owner):
         assert active_from.second == active_from.microsecond == 0
         with pytest.raises(SetupError, match="cannot reuse retired target"):
             bootstrap(owner, targets, passwords)
+
+
+def test_staged_https_observation_reaches_postgresql_as_worker(owner):
+    service_id = "fixture-https"
+    slot = owner.execute(
+        "SELECT active_from FROM public.services WHERE id = %s", (service_id,)
+    ).fetchone()[0]
+    with connect(WORKER_ROLE, "db_worker_password") as worker:
+        observation, stored = check_once.observe_once(worker, service_id, slot)
+    try:
+        assert stored
+        assert (observation.state, observation.reason_code, observation.http_status) == ("UP", "ok", 200)
+        assert observation.tls_expiring_soon
+        persisted = owner.execute(
+            "SELECT observed_at, state, dns_status, tcp_status, tls_status, http_stage_status, "
+            "dns_ms, tcp_ms, tls_ms, http_ms, http_status, tls_expires_at, selected_ip "
+            "FROM public.checks WHERE service_id = %s AND slot_at = %s",
+            (service_id, slot),
+        ).fetchone()
+        assert persisted == (
+            observation.observed_at, "UP", "ok", "ok", "ok", "ok",
+            observation.dns_ms, observation.tcp_ms, observation.tls_ms, observation.http_ms,
+            200, observation.tls_expires_at, observation.selected_ip,
+        )
+        assert all(value is not None and value >= 0 for value in persisted[6:10])
+    finally:
+        if stored:
+            owner.execute(
+                "DELETE FROM public.checks WHERE service_id = %s AND slot_at = %s", (service_id, slot)
+            )
+
+
+def test_an_inactive_or_unknown_catalog_target_never_starts_a_probe(owner, monkeypatch):
+    def fail_if_called(target):
+        pytest.fail(f"Unexpected probe for {target.id}")
+
+    monkeypatch.setattr(check_once, "run_probe", fail_if_called)
+    before_activation = fixture_slot(owner) - timedelta(minutes=1)
+    with connect(WORKER_ROLE, "db_worker_password") as worker:
+        with pytest.raises(DatabaseConfigError, match="inactive"):
+            check_once.observe_once(worker, "fixture-tcp", before_activation)
+        with pytest.raises(DatabaseConfigError, match="absent"):
+            check_once.observe_once(worker, "unknown-target", before_activation)
+
+
+def test_observation_rejects_an_open_transaction(owner, monkeypatch):
+    monkeypatch.setattr(check_once, "run_probe", lambda target: pytest.fail("Unexpected probe"))
+    with connect(WORKER_ROLE, "db_worker_password") as worker, worker.transaction():
+        worker.execute("SELECT 1")
+        with pytest.raises(DatabaseConfigError, match="idle autocommit"):
+            check_once.observe_once(worker, "fixture-tcp", fixture_slot(owner))

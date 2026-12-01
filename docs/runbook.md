@@ -67,6 +67,16 @@ Preparation uses the OpenSSL binary already in the pinned Debian-based PostgreSQ
 
 The fixture returns 200 from `/health` while `.local/fixture-health/healthy` exists and 503 when that file is absent. Preparation preserves the marker's current state after the first run.
 
+### Record one observation
+
+From the repository root, select an active target ID for a single check.
+
+```sh
+docker compose --profile tools run --rm --build check-once fixture-https
+```
+
+The command reads the PostgreSQL catalog using the worker role and chooses the current UTC slot on the target's cadence. A newly configured target becomes eligible at its first aligned slot. The command gives the probe subprocess eight seconds to return a result, validates the result, and inserts one observation. The output reports stage timings in milliseconds, certificate expiry and a `stored` flag. A false flag means the database already holds that service and slot. The observation state describes the target, while the command exit code reports whether the check could be processed. [Python subprocess timeout](https://docs.python.org/3.14/library/subprocess.html#subprocess.run) · [urllib3 pinned HTTPS transport](https://urllib3.readthedocs.io/en/2.8.0/advanced-usage.html#custom-sni-hostname)
+
 Run integration tests in a separate Compose project and local directory. Stop the local stack with `docker compose down` to release the fixed fixture subnet while preserving its database volume.
 
 ```sh

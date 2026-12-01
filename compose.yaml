@@ -156,6 +156,28 @@ services:
         condition: service_healthy
     logging: *logging
 
+  check-once:
+    profiles: [tools]
+    build:
+      context: .
+      target: runtime
+    entrypoint: ["python", "-m", "sentinel.check_once"]
+    environment:
+      DB_HOST: db
+      DB_NAME: ${SENTINEL_DB_NAME:-sentinel}
+    secrets:
+      - db_worker_password
+      - fixture_ca
+    networks:
+      - data
+      - probe
+    depends_on:
+      setup:
+        condition: service_completed_successfully
+      fixture:
+        condition: service_healthy
+    logging: *logging
+
 networks:
   data:
     internal: true

@@ -7,28 +7,22 @@ from psycopg import sql
 from psycopg.rows import dict_row
 
 from sentinel.config import ConfigError, Target, load_targets
+from sentinel.db import (
+    OWNER_ROLE,
+    SCHEMA_VERSION,
+    WEB_ROLE,
+    WORKER_ROLE,
+    DatabaseConfigError,
+    connect_database,
+    read_password,
+)
 
-SCHEMA_VERSION = 1
 SCHEMA_FILE = Path(__file__).resolve().parents[1] / "sql" / "001_schema.sql"
-OWNER_ROLE = "sentinel_owner"
-WEB_ROLE = "sentinel_web"
-WORKER_ROLE = "sentinel_worker"
 MEASUREMENT_FIELDS = ("kind", "hostname", "ipv4", "port", "path", "period_s")
 
 
 class SetupError(ValueError):
     pass
-
-
-def _read_password(variable: str, secret: str) -> str:
-    path = Path(os.environ.get(variable, f"/run/secrets/{secret}"))
-    try:
-        password = path.read_text(encoding="utf-8").rstrip("\n")
-    except (OSError, UnicodeError):
-        raise SetupError(f"could not read the {secret} secret") from None
-    if not password or not password.isprintable():
-        raise SetupError(f"{secret} must contain one nonempty password")
-    return password
 
 
 def _apply_schema(connection: psycopg.Connection) -> None:
@@ -145,23 +139,16 @@ def main() -> int:
     try:
         manifest = Path(os.environ.get("SENTINEL_TARGETS_FILE", "/app/config/targets.toml"))
         targets = load_targets(manifest)
-        owner_password = _read_password("DB_OWNER_PASSWORD_FILE", "db_owner_password")
+        owner_password = read_password("DB_OWNER_PASSWORD_FILE", "db_owner_password")
         passwords = {
-            WEB_ROLE: _read_password("DB_WEB_PASSWORD_FILE", "db_web_password"),
-            WORKER_ROLE: _read_password("DB_WORKER_PASSWORD_FILE", "db_worker_password"),
+            WEB_ROLE: read_password("DB_WEB_PASSWORD_FILE", "db_web_password"),
+            WORKER_ROLE: read_password("DB_WORKER_PASSWORD_FILE", "db_worker_password"),
         }
         if len({owner_password, *passwords.values()}) != 3:
             raise SetupError("the database roles require three distinct passwords")
-        with psycopg.connect(
-            host=os.environ.get("DB_HOST", "db"),
-            dbname=os.environ.get("DB_NAME", "sentinel"),
-            user=OWNER_ROLE,
-            password=owner_password,
-            connect_timeout=2,
-            autocommit=True,
-        ) as connection:
+        with connect_database(OWNER_ROLE, owner_password) as connection:
             bootstrap(connection, targets, passwords)
-    except (ConfigError, SetupError) as error:
+    except (ConfigError, DatabaseConfigError, SetupError) as error:
         print(f"Setup failed: {error}", file=sys.stderr)
         return 1
     except OSError:
