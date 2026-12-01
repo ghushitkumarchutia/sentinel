@@ -1,0 +1,28 @@
+[[targets]]
+id = "fixture-tcp"
+label = "Fixture TCP"
+kind = "tcp"
+hostname = "fixture.sentinel.test"
+ipv4 = "172.30.250.10"
+port = 8081
+period_s = 60
+
+[[targets]]
+id = "fixture-http"
+label = "Fixture HTTP"
+kind = "http"
+hostname = "fixture.sentinel.test"
+ipv4 = "172.30.250.10"
+port = 8081
+period_s = 60
+path = "/health"
+
+[[targets]]
+id = "fixture-https"
+label = "Fixture HTTPS"
+kind = "https"
+hostname = "fixture.sentinel.test"
+ipv4 = "172.30.250.10"
+port = 8443
+period_s = 60
+path = "/health"
