@@ -103,19 +103,36 @@ docker compose --profile tools run --rm --build check-once fixture-https
 
 The command reads the PostgreSQL catalog using the worker role and chooses the current UTC slot on the target's cadence. A newly configured target becomes eligible at its first aligned slot. The command gives the probe subprocess eight seconds to return a result, validates the result, and inserts one observation. The output reports stage timings in milliseconds, certificate expiry and a `stored` flag. A false flag means the database already holds that service and slot. The observation state describes the target, while the command exit code reports whether the check could be processed. [Python subprocess timeout](https://docs.python.org/3.14/library/subprocess.html#subprocess.run) · [urllib3 pinned HTTPS transport](https://urllib3.readthedocs.io/en/2.8.0/advanced-usage.html#custom-sni-hostname)
 
-Run integration tests in a separate Compose project and local directory. Stop the local stack with `docker compose down` to release the fixture subnet and proxy port while preserving its database volume.
+## Local fault and recovery exercise
+
+Use `sentinel-test` as a disposable Compose project with its own secrets and volumes. Stop the regular stack to release the fixture subnet and proxy port while preserving its database volume.
 
 ```sh
+docker compose down
+
 (
+  set -eu
   umask 077
+  export COMPOSE_PROJECT_NAME=sentinel-test
   export SENTINEL_LOCAL_DIR=./.local/test
-  mkdir -p "$SENTINEL_LOCAL_DIR" || exit $?
-  docker compose -p sentinel-test --profile tools run --rm --no-deps --user "$(id -u):$(id -g)" prepare || exit $?
-  docker compose -p sentinel-test --profile test run --rm --build tests
-  status=$?
-  docker compose -p sentinel-test --profile test down --volumes
-  exit "$status"
+  mkdir -p "$SENTINEL_LOCAL_DIR"
+  trap 'docker compose --profile test down --volumes' 0
+  trap 'exit 1' HUP INT TERM
+  docker compose --profile tools run --rm --no-deps --user "$(id -u):$(id -g)" prepare
+  docker compose up -d db setup fixture
+  docker compose wait setup
+  docker compose --profile test run --rm --build tests pytest -q
+  docker compose up -d --wait --wait-timeout 75
+  ./scripts/check-demo.sh
 )
 ```
 
-Start the local stack again with `docker compose up -d` after the test project releases the fixture subnet.
+[The demo check](../scripts/check-demo.sh) uses the three fixture targets at 60-second intervals. It changes the marker and checks the reports through Nginx for a new batch within two minutes of each change. It verifies HTTP 503 alongside working TCP and verified TLS, then checks one failure and one recovery for each web target. An exit or handled interruption restores the marker to its original state.
+
+The script pauses the worker until reports show `STALE` with last state `UP`. While writes are paused, it compares the service count, check count and latest slot before and after replacing the PostgreSQL container. After unpausing, it waits for a fresh healthy batch. [Compose pause](https://docs.docker.com/reference/cli/docker/compose/pause/) · [Docker volume lifecycle](https://docs.docker.com/engine/storage/volumes/#a-volumes-lifecycle)
+
+Restart the regular stack after the test project releases the fixture subnet.
+
+```sh
+docker compose up -d --wait --wait-timeout 75
+```
