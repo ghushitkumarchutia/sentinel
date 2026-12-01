@@ -136,3 +136,31 @@ Restart the regular stack after the test project releases the fixture subnet.
 ```sh
 docker compose up -d --wait --wait-timeout 75
 ```
+
+## Sydney infrastructure
+
+Use the MFA-backed temporary AWS operator session. Confirm that the account is on the active AWS Free Plan and that the US$5 monthly budget has a verified email recipient. The actual-cost alert triggers above US$4 before credits. AWS can report spending after a delay, so check credit usage and schedule teardown for the end of the demo. Sydney list rates checked on 2 December 2026 put the instance, 20 GiB gp3 root disk and public IPv4 at about US$0.41 for 12 hours or US$1.63 for 48 hours, before credits, taxes and transfer. [AWS Free Plan](https://docs.aws.amazon.com/awsaccountbilling/latest/aboutv2/free-tier-plans.html) · [Budget notifications](https://docs.aws.amazon.com/cost-management/latest/userguide/budgets-managing-costs.html) · [AWS Pricing Calculator](https://calculator.aws/) · [Public IPv4 pricing](https://aws.amazon.com/vpc/pricing/)
+
+From the repository root, set `AWS_PROFILE` to the temporary operator profile. Copy `infra/terraform.tfvars.example` to the ignored `infra/terraform.tfvars` under `umask 077`. Set the expected account ID and current public IPv4 `/32`. Recheck that the pinned Canonical AMI and the imported key pair exist in Sydney. Keep the input file, plans, state and backups on encrypted local storage with a single operator.
+
+```sh
+umask 077
+aws sts get-caller-identity
+aws freetier get-account-plan-state --region us-east-1
+terraform -chdir=infra fmt -check
+terraform -chdir=infra init -input=false -lockfile=readonly
+terraform -chdir=infra validate
+terraform -chdir=infra plan -input=false -out=demo.tfplan
+terraform -chdir=infra show demo.tfplan
+```
+
+Review the saved plan and confirm the account and alert before applying. Check the pinned Ubuntu 24.04 amd64 AMI, matching key pair, source IPv4 `/32` for TCP 22, TCP 80 and 443 egress, Standard CPU credits, IMDSv2 and encrypted 20 GiB gp3 root disk. Replan if the operator IP or inputs change.
+
+```sh
+terraform -chdir=infra apply -input=false demo.tfplan
+terraform -chdir=infra plan -input=false -detailed-exitcode
+```
+
+The second plan exits with 0 for no changes, 1 for an error or 2 for a difference. After an interrupted apply, preserve the state and inspect a fresh plan before retrying. [Terraform plan](https://developer.hashicorp.com/terraform/cli/commands/plan) · [Terraform local backend](https://developer.hashicorp.com/terraform/language/backend/local)
+
+In the Sydney VPC console, follow `sentinel-public` from the subnet to its associated route table. Verify the local route for `10.42.0.0/16` and the active IPv4 default route through an attached internet gateway. Use the Terraform instance ID to verify its subnet, public IPv4, security group, metadata settings and attached encrypted root volume in EC2. This establishes the network path and the instance settings for the deployment phase. [AWS route tables](https://docs.aws.amazon.com/vpc/latest/userguide/VPC_Route_Tables.html)
