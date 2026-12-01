@@ -1,0 +1,182 @@
+name: sentinel
+
+x-postgres-image: &postgres-image postgres:17.12-trixie@sha256:97fb53376be3e4fb1a8a61421daa69dcc3bf2fa39bda3259f5245f9a455af1a9
+x-db-environment: &db-environment
+  DB_HOST: db
+  DB_NAME: ${SENTINEL_DB_NAME:-sentinel}
+  SENTINEL_TARGETS_FILE: /app/config/targets.toml
+x-db-secrets: &db-secrets
+  - db_owner_password
+  - db_web_password
+  - db_worker_password
+x-targets-mount: &targets-mount
+  type: bind
+  source: ${SENTINEL_TARGETS_PATH:-./config/targets.toml}
+  target: /app/config/targets.toml
+  read_only: true
+  bind:
+    create_host_path: false
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "5m"
+    max-file: "2"
+
+services:
+  db:
+    image: *postgres-image
+    command:
+      [
+        "postgres",
+        "-c",
+        "timezone=UTC",
+        "-c",
+        "password_encryption=scram-sha-256",
+      ]
+    environment:
+      POSTGRES_DB: ${SENTINEL_DB_NAME:-sentinel}
+      POSTGRES_USER: sentinel_owner
+      POSTGRES_PASSWORD_FILE: /run/secrets/db_owner_password
+      POSTGRES_HOST_AUTH_METHOD: scram-sha-256
+    secrets:
+      - db_owner_password
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    networks:
+      - data
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          'pg_isready -h 127.0.0.1 -U "$$POSTGRES_USER" -d "$$POSTGRES_DB"',
+        ]
+      interval: 2s
+      timeout: 2s
+      retries: 20
+      start_period: 5s
+    restart: unless-stopped
+    logging: *logging
+
+  setup:
+    build:
+      context: .
+      target: runtime
+    environment: *db-environment
+    secrets: *db-secrets
+    volumes:
+      - *targets-mount
+    networks:
+      - data
+    depends_on:
+      db:
+        condition: service_healthy
+    logging: *logging
+
+  fixture:
+    image: nginx:1.30.8-trixie@sha256:755983e0e0e568e4c86297cc91485d7a6f9fb73e42d8a19cdba3eac9e8b8cfc9
+    secrets:
+      - fixture_leaf
+      - fixture_key
+    volumes:
+      - type: bind
+        source: ./demo/nginx.conf
+        target: /etc/nginx/nginx.conf
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${SENTINEL_LOCAL_DIR:-./.local}/fixture-health
+        target: /run/fixture-health
+        read_only: true
+        bind:
+          create_host_path: false
+    networks:
+      probe:
+        ipv4_address: 172.30.250.10
+        aliases:
+          - fixture.sentinel.test
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "curl",
+          "--silent",
+          "--show-error",
+          "--max-time",
+          "1",
+          "--output",
+          "/dev/null",
+          "http://127.0.0.1:8081/",
+        ]
+      interval: 2s
+      timeout: 2s
+      retries: 15
+    restart: unless-stopped
+    logging: *logging
+
+  prepare:
+    profiles: [tools]
+    image: *postgres-image
+    entrypoint: ["/bin/sh", "/tooling/make-certs.sh"]
+    user: "10001:10001"
+    network_mode: none
+    volumes:
+      - type: bind
+        source: ./demo/make-certs.sh
+        target: /tooling/make-certs.sh
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${SENTINEL_LOCAL_DIR:-./.local}
+        target: /local
+        bind:
+          create_host_path: false
+
+  tests:
+    profiles: [test]
+    build:
+      context: .
+      target: test
+    environment: *db-environment
+    secrets:
+      - db_owner_password
+      - db_web_password
+      - db_worker_password
+      - fixture_ca
+    volumes:
+      - *targets-mount
+    networks:
+      - data
+      - probe
+    depends_on:
+      setup:
+        condition: service_completed_successfully
+      fixture:
+        condition: service_healthy
+    logging: *logging
+
+networks:
+  data:
+    internal: true
+  probe:
+    ipam:
+      config:
+        - subnet: 172.30.250.0/28
+
+volumes:
+  pgdata:
+
+secrets:
+  db_owner_password:
+    file: ${SENTINEL_LOCAL_DIR:-./.local}/secrets/db-owner
+  db_web_password:
+    file: ${SENTINEL_LOCAL_DIR:-./.local}/secrets/db-web
+  db_worker_password:
+    file: ${SENTINEL_LOCAL_DIR:-./.local}/secrets/db-worker
+  fixture_ca:
+    file: ${SENTINEL_LOCAL_DIR:-./.local}/secrets/fixture/ca.pem
+  fixture_leaf:
+    file: ${SENTINEL_LOCAL_DIR:-./.local}/secrets/fixture/leaf.pem
+  fixture_key:
+    file: ${SENTINEL_LOCAL_DIR:-./.local}/secrets/fixture/leaf.key

@@ -42,8 +42,42 @@ On 1 December 2026, Docker Desktop reported Engine 29.8.2, Compose 5.6.0 and 3.8
 - Check that `127.0.0.1:8080` and `127.0.0.1:18080` can bind. Compare `172.30.250.0/28` against host routes and Docker IPAM ranges. On macOS use `netstat -rn -f inet` for the host routes. Recheck if a VPN, Docker network or published service changes.
 - Keep generated project credentials and database dumps under `.local/`, outside Git and the build context. Save Terraform plans with a `.tfplan` suffix. Track the nonsecret environment and Terraform examples and the provider lock file when they are introduced. [Git ignore rules](https://git-scm.com/docs/gitignore) · [Docker build context](https://docs.docker.com/build/concepts/context/#dockerignore-files)
 
-### AWS checks pending
+### AWS preflight
 
-The intended region is `us-east-1`. Once the operator is ready, use their locally signed-in, MFA-backed profile for `aws sts get-caller-identity` and confirm the account. Verify billing access or an existing budget alert, required EC2/VPC permissions, the operator's current public IPv4 `/32` and an existing regional EC2 key pair matching the local SSH public key.
+The operator chose Sydney (`ap-southeast-2`). Read-only checks on 1 December 2026 confirmed the account and region, the matching `sentinel-ec2` public key, `t3.small` availability, the operator's public IPv4, and access to AWS Budgets. IAM policy simulation allowed all 34 tested EC2/VPC actions. Recheck the regional AMI and operator IPv4 before provisioning and configure a budget alert.
 
-Use `aws ec2 describe-images` in `us-east-1` with Canonical owner `099720109477`. Filter for state `available`, architecture `x86_64`, HVM, EBS and name `ubuntu/images/hvm-ssd-gp3/ubuntu-noble-24.04-amd64-server-*`. Confirm the AMI in the chosen account before pinning it in the later Terraform inputs. [AWS identity](https://docs.aws.amazon.com/cli/latest/reference/sts/get-caller-identity.html) · [Canonical AMI lookup](https://ubuntu.com/aws/docs/aws-how-to/instances/find-ubuntu-images/) · [AWS key pairs](https://docs.aws.amazon.com/cli/latest/reference/ec2/describe-key-pairs.html)
+The preflight found Canonical Ubuntu 24.04 amd64 AMI `ami-0c66e65aa653719c5`. To repeat the selection, use `aws ec2 describe-images` in Sydney with Canonical owner `099720109477`. Filter for state `available`, architecture `x86_64`, HVM, EBS and name `ubuntu/images/hvm-ssd-gp3/ubuntu-noble-24.04-amd64-server-*`. Pin the verified regional AMI during the Terraform phase. [AWS identity](https://docs.aws.amazon.com/cli/latest/reference/sts/get-caller-identity.html) · [Canonical AMI lookup](https://ubuntu.com/aws/docs/aws-how-to/instances/find-ubuntu-images/) · [AWS key pairs](https://docs.aws.amazon.com/cli/latest/reference/ec2/describe-key-pairs.html)
+
+## Local bootstrap
+
+From the repository root, prepare the local secrets, then start PostgreSQL, the fixture and one-shot setup.
+
+```sh
+umask 077
+mkdir -p .local
+docker compose --profile tools run --rm --no-deps --user "$(id -u):$(id -g)" prepare
+docker compose up -d --build
+docker compose wait setup
+docker compose logs setup
+```
+
+Setup reports schema version 1 and the number of configured targets. Run `docker compose run --rm setup` after a catalog change. The PostgreSQL volume preserves the catalog and observations across container replacement. PostgreSQL and the fixture are reachable on their Compose networks.
+
+Preparation uses the OpenSSL binary already in the pinned Debian-based PostgreSQL image. It keeps the generated files inside the private `.local/` directory. Individual Compose secret mounts let their intended consumers read the required files. The local CA signing key is discarded after issuance. To renew an expired certificate, stop the fixture, move `.local/secrets/fixture` aside, rerun preparation and recreate the fixture so it loads the new certificate. [Compose file secrets](https://docs.docker.com/compose/how-tos/use-secrets/) · [OpenSSL certificate extensions](https://docs.openssl.org/3.5/man5/x509v3_config/)
+
+The fixture returns 200 from `/health` while `.local/fixture-health/healthy` exists and 503 when that file is absent. Preparation preserves the marker's current state after the first run.
+
+Run integration tests in a separate Compose project and local directory. Stop the local stack with `docker compose down` to release the fixed fixture subnet while preserving its database volume.
+
+```sh
+(
+  umask 077
+  export SENTINEL_LOCAL_DIR=./.local/test
+  mkdir -p "$SENTINEL_LOCAL_DIR" || exit $?
+  docker compose -p sentinel-test --profile tools run --rm --no-deps --user "$(id -u):$(id -g)" prepare || exit $?
+  docker compose -p sentinel-test --profile test run --rm --build tests
+  status=$?
+  docker compose -p sentinel-test --profile test down --volumes
+  exit "$status"
+)
+```
