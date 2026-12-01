@@ -1,0 +1,17 @@
+[project]
+name = "sentinel"
+version = "0.1.0"
+requires-python = "==3.14.*"
+dependencies = [
+    "flask==3.1.3",
+    "gunicorn==27.0.1",
+    "psycopg[binary]==3.3.9",
+    "urllib3==2.8.0",
+]
+
+[dependency-groups]
+dev = ["pytest==9.2.0"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = ["-p", "no:cacheprovider"]
