@@ -1,0 +1,12 @@
+Sentinel EC2 test run
+Git commit 9fcb368269376ab779b51d5dfed52c24b586ffbc
+Sydney (ap-southeast-2), Ubuntu 24.04 LTS on linux/amd64
+Docker Engine 29.10.1 and Compose 5.8.1
+Disposable sentinel-test project with its own PostgreSQL volume and fixture inputs
+Command in the Compose test container
+python -m pytest -q
+
+........................................................................ [ 49%]
+........................................................................ [ 99%]
+.                                                                        [100%]
+145 passed in 7.37s
