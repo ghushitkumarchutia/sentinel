@@ -35,3 +35,18 @@ The HTTPS dashboard was captured over the SSH tunnel on 2 December 2026 at 05:25
 | Web image on EC2                            | `sha256:7440e0eb4d7162ce8892138fce6de55064a038ca9e043f2bc4632caead01e61f` |
 | Worker image on EC2                         | `sha256:464aedf36a7c46644de8c93d0a8c896269f4ed6e88f9ac707ac2ef2b8e49b15a` |
 | Test image on EC2                           | `sha256:31fa7da38434c86f2f34fabc3a6897876cd43e02aa53db473d0cdb1840e18368` |
+
+## Backup and teardown
+
+The demo tag `sentinel-demo` points to the tested application revision above. The worker stopped gracefully before export. A PostgreSQL 17.12 custom archive was streamed off-host over SSH and stored with mode `0600` under `.local/backups/` on encrypted local storage.
+
+| Recovery check | Frozen EC2 database     | Disposable PostgreSQL 17.12 restore |
+| -------------- | ----------------------- | ----------------------------------- |
+| Schema version | 1                       | 1                                   |
+| Services       | 3                       | 3                                   |
+| Observations   | 1,497                   | 1,497                               |
+| Latest slot    | 2 Dec 2026 05:36:00 UTC | 2 Dec 2026 05:36:00 UTC             |
+
+The ordered row checksums matched for the schema version, service catalog and observations. The isolated restore completed at 05:38:02 UTC and its temporary container and volume were removed. The runbook's restore commands passed a second test against the same archive. [Backup and restore procedure](../runbook.md#backup-restore-and-teardown)
+
+The saved destroy plan applied 11 project deletions. Terraform listed zero state entries after the apply. The Sydney inventory confirmed the terminated instance, deleted root volume and network interface, and released public IPv4. At 05:44:51 UTC, no retained Sentinel volumes, snapshots, Elastic IPs or VPC resources were found. The EC2 dashboard also showed zero running instances, volumes, snapshots and Elastic IPs. AWS reported the Free Plan as active.

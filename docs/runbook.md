@@ -2,7 +2,7 @@
 
 ## Decision 001 — Authorized targets and observations
 
-The [approved development plan](../dev/Sentinel-Development-Plan.md) governs implementation. It selects urllib3 for connections to a pinned address, SQL for historical aggregation, and Terraform for the later AWS deployment.
+Sentinel uses urllib3 to connect to a pinned address, SQL for historical aggregation, and Terraform to provision its AWS host.
 
 [The target manifest](../config/targets.toml) authorizes three checks against one project-owned Docker fixture. The TCP and HTTP checks share port 8081. HTTPS uses port 8443. Both web checks request `/health`. The Compose `probe` network reserves `172.30.250.10` for `fixture.sentinel.test` on `172.30.250.0/28`. These three checks share one host and failure domain. The `.test` name is reserved for private testing. [RFC 2606](https://www.rfc-editor.org/rfc/rfc2606.html)
 
@@ -116,12 +116,11 @@ docker compose down
   export COMPOSE_PROJECT_NAME=sentinel-test
   export SENTINEL_LOCAL_DIR=./.local/test
   mkdir -p "$SENTINEL_LOCAL_DIR"
-  trap 'docker compose --profile test down --volumes' 0
+  trap 'docker compose --profile test --profile tools down --volumes' 0
   trap 'exit 1' HUP INT TERM
   docker compose --profile tools run --rm --no-deps --user "$(id -u):$(id -g)" prepare
-  docker compose up -d db setup fixture
-  docker compose wait setup
-  docker compose --profile test run --rm --build tests pytest -q
+  docker compose up -d --build --wait --wait-timeout 90 proxy fixture
+  docker compose --profile test run --rm --no-deps --build tests python -m pytest -q
   docker compose up -d --wait --wait-timeout 75
   ./scripts/check-demo.sh
 )
@@ -164,3 +163,161 @@ terraform -chdir=infra plan -input=false -detailed-exitcode
 The second plan exits with 0 for no changes, 1 for an error or 2 for a difference. After an interrupted apply, preserve the state and inspect a fresh plan before retrying. [Terraform plan](https://developer.hashicorp.com/terraform/cli/commands/plan) · [Terraform local backend](https://developer.hashicorp.com/terraform/language/backend/local)
 
 In the Sydney VPC console, follow `sentinel-public` from the subnet to its associated route table. Verify the local route for `10.42.0.0/16` and the active IPv4 default route through an attached internet gateway. Use the Terraform instance ID to verify its subnet, public IPv4, security group, metadata settings and attached encrypted root volume in EC2. This establishes the network path and the instance settings for the deployment phase. [AWS route tables](https://docs.aws.amazon.com/vpc/latest/userguide/VPC_Route_Tables.html)
+
+## Deploy on EC2
+
+Use the EC2 system log to verify the ED25519 host fingerprint before accepting the first SSH connection. On the workstation, set the SSH key path and capture the instance address from Terraform.
+
+```sh
+sentinel_key="$HOME/.ssh/sentinel-ec2"
+sentinel_host="ubuntu@$(terraform -chdir=infra output -raw public_ip)"
+ssh -o HostKeyAlgorithms=ssh-ed25519 -o IdentitiesOnly=yes -i "$sentinel_key" "$sentinel_host"
+```
+
+On Ubuntu, run `sudo apt-get update` and `sudo apt-get --with-new-pkgs upgrade`. Reboot if `/var/run/reboot-required` exists, then verify `timedatectl show -p NTPSynchronized --value` reports `yes`. Configure Docker's signed `noble` apt repository from the installation guide. Check the package versions with `apt-cache madison docker-ce docker-ce-cli docker-compose-plugin` before installing the verified releases.
+
+```sh
+sentinel_engine='5:29.10.1-1~ubuntu.24.04~noble'
+sentinel_compose='5.8.1-1~ubuntu.24.04~noble'
+sudo apt-get install "docker-ce=$sentinel_engine" "docker-ce-cli=$sentinel_engine" \
+  containerd.io docker-buildx-plugin "docker-compose-plugin=$sentinel_compose"
+sudo systemctl enable --now docker.service containerd.service
+sudo docker version
+sudo docker compose version
+```
+
+Add the following settings in `/etc/ssh/sshd_config.d/10-sentinel.conf`. Keep the current session open, validate with `sudo sshd -t`, then use `sudo systemctl reload ssh`. Confirm a second key-only connection and inspect the effective settings with `sudo sshd -T`. [EC2 host fingerprint](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/connection-prereqs-general.html) · [Docker on Ubuntu](https://docs.docker.com/engine/install/ubuntu/) · [OpenSSH server settings](https://man.openbsd.org/sshd_config)
+
+```text
+PermitRootLogin no
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PubkeyAuthentication yes
+AuthenticationMethods publickey
+AllowTcpForwarding local
+PermitOpen 127.0.0.1:8080
+```
+
+From the workstation, transfer a tested commit into an unused deployment directory. The revision below is the one recorded in the Sydney evidence. The outer directory is private and the archived configuration stays readable by the application UID inside Compose.
+
+```sh
+(
+  set -eu
+  set -o pipefail
+  sentinel_revision=9fcb368269376ab779b51d5dfed52c24b586ffbc
+  git archive "$sentinel_revision" |
+    ssh -T -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes -i "$sentinel_key" "$sentinel_host" '
+      set -eu
+      umask 077
+      mkdir "$HOME/sentinel"
+      cd "$HOME/sentinel"
+      umask 022
+      tar --extract --file - --no-same-owner
+    '
+)
+```
+
+On EC2, generate the host-local inputs and start Compose. The sequential build reduces peak resource use on the small instance.
+
+```sh
+cd "$HOME/sentinel"
+umask 077
+mkdir -p .local
+sudo docker compose config --quiet
+sudo docker compose --profile tools run --rm --no-deps --user "$(id -u):$(id -g)" prepare
+sudo docker compose --parallel 1 up -d --build --wait --wait-timeout 120
+sudo docker compose exec -T proxy nginx -t
+sudo docker compose port proxy 8080
+```
+
+Open the tunnel from the workstation and leave it running while using the dashboard. In a second terminal, use `curl -fsS http://127.0.0.1:18080/readyz`. Check that the instance publishes the proxy at `127.0.0.1:8080` and that direct laptop connections to EC2 ports 8080, 8000 and 5432 fail. [OpenSSH forwarding](https://man.openbsd.org/ssh.1#L) · [Sydney deployment evidence](evidence/deployment.md)
+
+```sh
+ssh -N -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes -i "$sentinel_key" \
+  -o ExitOnForwardFailure=yes -L 127.0.0.1:18080:127.0.0.1:8080 "$sentinel_host"
+```
+
+## Backup, restore and teardown
+
+Run these commands from the workstation with the verified SSH host and key from the deployment steps. Use the default database name `sentinel` and keep the archive on encrypted local storage. Finish the previous validation exercise before stopping collection. Stopping the worker gracefully lets it flush its current batch. Keep one operator through export and teardown.
+
+```sh
+umask 077
+mkdir -p .local/backups
+sentinel_backup=$(mktemp -d "$PWD/.local/backups/sydney.XXXXXXXX")
+cat > "$sentinel_backup/counts.sql" <<'SQL'
+SET TIME ZONE 'UTC';
+SELECT (SELECT version FROM public.schema_version),
+       (SELECT count(*) FROM public.services),
+       count(*), max(slot_at)
+FROM public.checks;
+SQL
+(
+  set -eu
+  ssh -T -o StrictHostKeyChecking=yes -i "$sentinel_key" "$sentinel_host" \
+    'cd "$HOME/sentinel" && sudo docker compose stop -t 30 worker'
+  ssh -T -o StrictHostKeyChecking=yes -i "$sentinel_key" "$sentinel_host" \
+    'cd "$HOME/sentinel" && sudo docker compose exec -T db psql -XAtq -v ON_ERROR_STOP=1 -U sentinel_owner -d sentinel' \
+    < "$sentinel_backup/counts.sql" > "$sentinel_backup/source.txt"
+  ssh -T -o StrictHostKeyChecking=yes -i "$sentinel_key" "$sentinel_host" \
+    'cd "$HOME/sentinel" && sudo docker compose exec -T db pg_dump -Fc -U sentinel_owner -d sentinel' \
+    > "$sentinel_backup/sentinel.dump.part"
+  mv "$sentinel_backup/sentinel.dump.part" "$sentinel_backup/sentinel.dump"
+)
+```
+
+Restore the archive into a temporary PostgreSQL container with no network and compare the schema version, service count, check count and latest slot. The container uses the same pinned image as Compose. Removing it also removes its anonymous data volume. During a future application restore, setup can recreate role grants. [PostgreSQL custom dump](https://www.postgresql.org/docs/17/app-pgdump.html) · [PostgreSQL restore](https://www.postgresql.org/docs/17/app-pgrestore.html)
+
+```sh
+(
+  set -eu
+  sentinel_pg=$(docker compose config --images db)
+  POSTGRES_PASSWORD=$(docker run --rm --network none --entrypoint openssl "$sentinel_pg" rand -hex 32)
+  export POSTGRES_PASSWORD
+  sentinel_restore=$(docker run -d --rm --network none --env POSTGRES_PASSWORD \
+    --env POSTGRES_DB=sentinel_restore "$sentinel_pg" -c timezone=UTC)
+  unset POSTGRES_PASSWORD
+  trap 'docker stop "$sentinel_restore" >/dev/null' 0
+  trap 'exit 1' HUP INT TERM
+  sentinel_tries=0
+  until docker exec "$sentinel_restore" pg_isready -q -h 127.0.0.1 -U postgres -d sentinel_restore; do
+    sentinel_tries=$((sentinel_tries + 1))
+    test "$sentinel_tries" -lt 45
+    sleep 1
+  done
+  docker exec -i "$sentinel_restore" pg_restore --no-owner --no-acl --single-transaction \
+    -U postgres -d sentinel_restore < "$sentinel_backup/sentinel.dump"
+  docker exec -i "$sentinel_restore" psql -XAtq -v ON_ERROR_STOP=1 -U postgres -d sentinel_restore \
+    < "$sentinel_backup/counts.sql" > "$sentinel_backup/restored.txt"
+  cmp "$sentinel_backup/source.txt" "$sentinel_backup/restored.txt"
+)
+```
+
+On any backup or restore error, keep the EC2 instance and run `sudo docker compose start worker` in its project directory. Retry the backup after resolving the error. Keep the private archive and Terraform state. Once the restore matches, record the expected resource IDs privately and review the saved plan. Termination deletes the instance's root EBS volume and the database it contains. [EBS volume deletion](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/preserving-volumes-on-termination.html)
+
+```sh
+umask 077
+terraform -chdir=infra state list
+terraform -chdir=infra plan -destroy -input=false -out=destroy.tfplan
+terraform -chdir=infra show destroy.tfplan
+```
+
+Confirm the account, Sydney region and expected project-only deletions. Apply the saved plan and check for an empty state list. A saved destroy plan applies the exact actions from the review. [Terraform destroy](https://developer.hashicorp.com/terraform/cli/commands/destroy) · [Apply a saved plan](https://developer.hashicorp.com/terraform/cli/commands/apply)
+
+```sh
+terraform -chdir=infra apply -input=false destroy.tfplan
+terraform -chdir=infra state list
+```
+
+In the Sydney EC2 and VPC consoles, filter by the `Project=sentinel` tag and check the recorded instance, volume and network IDs. Verify termination, root volume deletion, and release of the public IP. A terminated instance can still appear in the instance list. Check its state and review volumes, snapshots and Elastic IPs for retained resources. The budget alert and imported SSH key pair are account prerequisites outside the Terraform plan. [AWS instance termination](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/terminating-instances.html)
+
+## Troubleshooting
+
+| Symptom                         | Check                                                                                                                                                                                         |
+| ------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 502 from Nginx                  | Check `docker compose ps` and `docker compose logs proxy web`. Verify the web health check and the `front` network before restarting services.                                                |
+| 503 from `/readyz`              | Check the database health, setup exit status and web SQLSTATE. A fixture 503 appears in the service report while the API remains ready.                                                       |
+| Empty or stale dashboard        | Check the target activation time, latest slot, synchronized clock and `docker compose logs worker`. Look for an active lock holder, skipped tick or failed transaction.                       |
+| Fixture TLS failure             | Verify the leaf expiry and hostname, the worker's CA mount and the clock. Use the fixture renewal steps above when the leaf expires.                                                          |
+| SSH tunnel fails                | Check that local port 18080 is free, the key matches the registered pair and the security group includes the operator's current IPv4 `/32`. Compare the host fingerprint before reconnecting. |
+| Terraform operation interrupted | Preserve the state and inspect a fresh plan and AWS inventory before retrying.                                                                                                                |
